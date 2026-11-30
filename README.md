@@ -17,7 +17,7 @@ magpie plugin add magpie-plugin-pink
 
 也可通过本地安装包安装：
 从 [GitHub Releases](https://github.com/YuchenWell/magpie-plugin-pink/releases/latest)
-下载 `magpie-plugin-pink-0.1.1.tgz`，解压后将包含 `package.json` 的目录命名为 `PinK`。
+下载 `magpie-plugin-pink-0.2.0.tgz`，解压后将包含 `package.json` 的目录命名为 `PinK`。
 在 Magpie 的插件页面添加该目录，或执行：
 
 ```sh
@@ -42,6 +42,16 @@ Magpie 未运行时，仅执行 CLI 模型选择或断开命令不保证立即�
 
 仅统计经过 Magpie 网关的请求，不导入 PinK 历史会话或关联逐会话费用。
 使用聊天功能仍需登录 PinK。
+
+### 在 Cocos 项目中生图
+
+1. 在 Magpie 的「设置 → 模型 → 图片」中选择生图模型
+2. 用 PinK 打开 Cocos 项目根目录，在 Agent 模式选择 `Magpie (PinK)` 下的 BYOK 模型
+3. 对 Agent 说「调用 `generate_image` 画一辆俯视角像素坦克，将 `path` 设为 `assets/tank.png`」
+
+连接时，插件会在同步的 Profile 中加入 `magpie-image`。Magpie 通过 MCP 获取 PinK 当前工作区的根目录，并从该目录解析相对保存路径。生图模型随 Magpie 的设置变化。
+
+如果 Profile 已有同名 MCP，插件会保留用户的配置。
 
 ## 配置
 

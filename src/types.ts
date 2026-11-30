@@ -5,6 +5,7 @@ export interface Profile {
   name: string;
   modelsPath: string;
   settingsPath: string;
+  mcpPath: string;
   inheritsModels: boolean;
 }
 
@@ -50,12 +51,21 @@ export interface DefaultFile {
   restoreWhole: boolean;
 }
 
+export interface ImageMcpFile {
+  path: string;
+  original: string | null;
+  lastContent: string;
+  restoreWhole: boolean;
+  server: JsonObject;
+}
+
 export interface Connection {
   id: string;
   root: string;
   profileIds: string[];
   models: ModelsFile[];
   defaults: DefaultFile[];
+  imageMcp?: ImageMcpFile[];
   syncedAt: string;
   error?: string;
 }
@@ -78,6 +88,7 @@ export interface Launch {
   packageRoot: string;
   workerPath: string;
   executable?: string;
+  magpieCommand?: string;
   generation: string;
   options: PluginOptions;
   parentPid: number;

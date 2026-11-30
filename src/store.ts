@@ -69,7 +69,8 @@ export class StateStore {
         && typeof connection.root === 'string'
         && Array.isArray(connection.profileIds)
         && Array.isArray(connection.models)
-        && Array.isArray(connection.defaults))
+        && Array.isArray(connection.defaults)
+        && (connection.imageMcp === undefined || Array.isArray(connection.imageMcp)))
     ) {
       throw new UserError('插件状态文件格式无效，已停止写入；请保留状态目录以便恢复', 409);
     }

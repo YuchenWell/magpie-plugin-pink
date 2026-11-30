@@ -21,9 +21,10 @@ export async function fixture() {
   await mkdir(user, { recursive: true });
   const store = new StateStore(path.join(directory, 'plugin-state'));
   const current = structuredClone(catalog);
-  const manager = new ConnectionManager(store, async () => current, [root]);
+  const manager = new ConnectionManager(store, async () => current, { configuredRoots: [root] });
   const models = path.join(user, 'chatLanguageModels.json');
   const settings = path.join(user, 'settings.json');
+  const mcp = path.join(user, 'mcp.json');
   const id = instanceId(await realpath(root));
   const connect = (defaultModelId?: string, profileIds = ['default']) =>
     manager.connect({ instanceId: id, profileIds, defaultModelId });
@@ -32,5 +33,5 @@ export async function fixture() {
     await writeFile(path.join(user, 'globalStorage', 'storage.json'),
       JSON.stringify({ userDataProfiles: entries }));
   };
-  return { directory, root, user, store, manager, current, models, settings, id, connect, writeProfiles };
+  return { directory, root, user, store, manager, current, models, settings, mcp, id, connect, writeProfiles };
 }

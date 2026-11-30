@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-pink",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "让 PinK 使用 Magpie 中配置的模型，并查看调用用量与费用",
   "license": "MIT",
   "repository": {

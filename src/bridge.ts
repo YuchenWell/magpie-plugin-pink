@@ -1,6 +1,6 @@
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
-import { ConnectionManager } from './connections.js';
+import { ConnectionManager, imageMcpServer } from './connections.js';
 import { canonicalRoot, findDefaultRoots, inspectInstance } from './discovery.js';
 import { catalogFromControl } from './gateway.js';
 import { editJson, errorMessage, object, UserError } from './json.js';
@@ -24,7 +24,7 @@ export class Bridge {
     this.manager = new ConnectionManager(this.store, async () => {
       if (!this.catalog) throw new UserError('尚未收到 Magpie 模型目录');
       return this.catalog;
-    });
+    }, { magpieCommand: launch.magpieCommand });
   }
 
   async status(): Promise<BridgeStatus> {
@@ -147,8 +147,13 @@ export class Bridge {
       if (!this.catalog.models.some(item => item.id === model)) throw new UserError('所选模型不在目录中');
       const { connections } = await this.store.read();
       const targets = await this.targets(connections);
-      const desired = digest([model, this.catalog, targets.map(({ instance, profileIds }) =>
-        [instance.root, profileIds])]);
+      const desired = digest([
+        model, this.catalog, imageMcpServer(this.catalog.baseUrl, this.launch.magpieCommand),
+        targets.map(({ instance, profileIds }) => [
+          instance.root, instance.profiles.filter(profile => profileIds.includes(profile.id))
+            .map(profile => [profile.id, profile.mcpPath]),
+        ]),
+      ]);
       if (status.state === 'connected' && status.appliedDigest === desired
         && connections.length === targets.length) return true;
 

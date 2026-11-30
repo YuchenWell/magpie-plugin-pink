@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { access, readFile, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, readFile, realpath, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -52,6 +53,33 @@ export function spawnWorker(
   child.unref();
 }
 
+/** 找到 PinK 可直接启动的 Magpie CLI
+ *
+ * 插件宿主的 process.execPath 是 Bun，桌面启动的 PinK 也不一定有终端的 PATH。
+ */
+async function findMagpieCommand(home: string): Promise<string> {
+  const binary = process.platform === 'win32' ? 'magpie.exe' : 'magpie';
+  const candidates = (process.env.PATH ?? '').split(path.delimiter)
+    .filter(directory => path.isAbsolute(directory))
+    .map(directory => path.join(directory, binary));
+  if (process.platform === 'darwin') {
+    const bundle = path.join('magpie.app', 'Contents', 'MacOS', binary);
+    candidates.push(path.join('/Applications', bundle), path.join(home, 'Applications', bundle));
+  } else if (process.platform === 'win32') {
+    const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    candidates.push(path.join(local, 'Programs', 'magpie', binary));
+  } else if (process.env.APPIMAGE && path.isAbsolute(process.env.APPIMAGE)) {
+    candidates.push(process.env.APPIMAGE);
+  }
+  candidates.push(path.join(home, '.local', 'bin', binary));
+
+  for (const candidate of new Set(candidates)) {
+    if (await stat(candidate).then(info => info.isFile(), () => false)
+      && await access(candidate, constants.X_OK).then(() => true, () => false)) return candidate;
+  }
+  return binary;
+}
+
 export async function launchConfig(packageRoot: string, options: PluginOptions): Promise<Launch> {
   const home = os.homedir();
   const configDir = await access(path.join(process.cwd(), 'plugins.json')).then(
@@ -70,10 +98,11 @@ export async function launchConfig(packageRoot: string, options: PluginOptions):
   }
 
   const workerPath = path.join(packageRoot, 'dist', 'worker.mjs');
+  const magpieCommand = await findMagpieCommand(home);
   return {
-    home, configDir, packageRoot, workerPath, options, parentPid: process.pid,
+    home, configDir, packageRoot, workerPath, options, magpieCommand, parentPid: process.pid,
     executable: process.execPath,
-    generation: digest([await readFile(workerPath, 'utf8'), options, configDir, packageRoot]),
+    generation: digest([await readFile(workerPath, 'utf8'), options, configDir, packageRoot, magpieCommand]),
   };
 }
 

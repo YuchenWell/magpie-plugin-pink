@@ -166,3 +166,79 @@ describe('配置连接与恢复', () => {
     expect(await readFile(path.join(own, 'settings.json'), 'utf8').catch(() => null)).toBeNull();
   });
 });
+
+describe('Magpie Image MCP', () => {
+  const entry = ['servers', 'magpie-image'];
+
+  it('合并 JSONC，重复同步只有一条配置，断开后逐字恢复', async () => {
+    const f = await setup();
+    const original = '{\n  // 用户的 MCP\n  "servers": {"existing":{"command":"mine"}},\n}\n';
+    await writeFile(f.mcp, original);
+    await f.connect();
+    const connected = await readFile(f.mcp, 'utf8');
+    expect(connected).toContain('// 用户的 MCP');
+    expect(parseConfig(connected, '')).toEqual({
+      servers: {
+        existing: { command: 'mine' },
+        'magpie-image': {
+          type: 'stdio', command: 'magpie', args: ['mcp', 'image'],
+          env: { MAGPIE_GATEWAY: f.current.baseUrl },
+        },
+      },
+    });
+    await f.manager.sync(f.id);
+    expect(await readFile(f.mcp, 'utf8')).toBe(connected);
+    expect((await f.store.read()).connections[0]?.imageMcp).toHaveLength(1);
+    expect(await f.manager.disconnect(f.id)).toEqual([]);
+    expect(await readFile(f.mcp, 'utf8')).toBe(original);
+  });
+
+  it('只配置选中的 Profile，继承默认 MCP 时共用同一文件', async () => {
+    const f = await setup();
+    const ids = ['work', 'inherit', 'untouched'];
+    const profiles = path.join(f.user, 'profiles');
+    await Promise.all(ids.map(id => mkdir(path.join(profiles, id), { recursive: true })));
+    await f.writeProfiles(ids.map(id => ({ location: id, useDefaultFlags: { mcp: id === 'inherit' } })));
+    await f.connect(undefined, ['default', 'work', 'inherit']);
+    const connected = await readFile(f.mcp, 'utf8');
+    expect(connected).toContain('magpie-image');
+    expect(await readFile(path.join(profiles, 'work', 'mcp.json'), 'utf8')).toBe(connected);
+    expect((await f.store.read()).connections[0]?.imageMcp).toHaveLength(2);
+    for (const id of ['inherit', 'untouched']) {
+      await expect(readFile(path.join(profiles, id, 'mcp.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+  });
+
+  it('更新仍由插件管理的网关，只移除插件的服务器并保留旁边的编辑', async () => {
+    const f = await setup();
+    await f.connect();
+    const withUserServer = editJson(await readFile(f.mcp, 'utf8'), ['servers', 'mine'], { command: 'mine' });
+    await writeFile(f.mcp, withUserServer);
+    f.current.baseUrl = 'http://127.0.0.1:4235';
+    await f.manager.sync(f.id);
+    expect(await readFile(f.mcp, 'utf8')).toContain(f.current.baseUrl);
+    expect(await f.manager.disconnect(f.id)).toEqual([]);
+    expect(parseConfig(await readFile(f.mcp, 'utf8'), '')).toEqual({ servers: { mine: { command: 'mine' } } });
+  });
+
+  it('保留用户修改的条目，也不接管后续连接中的同名条目', async () => {
+    const f = await setup();
+    await f.connect();
+    const manual = editJson(await readFile(f.mcp, 'utf8'), [...entry, 'cwd'], '/user/project');
+    await writeFile(f.mcp, manual);
+    await f.manager.sync(f.id);
+    expect((await f.manager.disconnect(f.id)).join('\n')).toContain('Magpie Image 已被用户更改');
+    await f.connect();
+    expect(await f.manager.disconnect(f.id)).toEqual([]);
+    expect(await readFile(f.mcp, 'utf8')).toBe(manual);
+  });
+
+  it('尊重用户删除 MCP 的操作', async () => {
+    const f = await setup();
+    await f.connect();
+    await rm(f.mcp);
+    await f.manager.sync(f.id);
+    await f.manager.disconnect(f.id);
+    await expect(readFile(f.mcp)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+});

@@ -13,9 +13,9 @@ export function object(value: unknown): value is JsonObject {
 }
 
 /** 解析 JSONC，并拒绝覆盖有语法错误的配置 */
-export function parseConfig(text: string, label: string): unknown {
+export function parseConfig(text: string, label: string, options?: { allowEmptyContent?: boolean }): unknown {
   const errors: ParseError[] = [];
-  const value: unknown = parse(text.replace(/^\uFEFF/, ''), errors, { allowTrailingComma: true });
+  const value: unknown = parse(text.replace(/^\uFEFF/, ''), errors, { allowTrailingComma: true, ...options });
   if (errors.length) throw new UserError(`${label} 存在 JSONC 语法错误，请先在 PinK 中修复`, 409);
   return value;
 }

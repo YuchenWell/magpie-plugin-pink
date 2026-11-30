@@ -18,6 +18,19 @@ interface ConnectionTarget {
   defaultModelId?: string;
 }
 
+const IMAGE_MCP_NAME = 'magpie-image';
+const IMAGE_MCP_PATH = ['servers', IMAGE_MCP_NAME];
+
+export function imageMcpServer(baseUrl: string, command = 'magpie'): JsonObject {
+  // Profile 配置没有可解析的 workspaceFolder，Magpie 通过 MCP roots 获取当前项目根目录
+  return {
+    type: 'stdio',
+    command,
+    args: ['mcp', 'image'],
+    env: { MAGPIE_GATEWAY: baseUrl },
+  };
+}
+
 async function filePath(file: string): Promise<string> {
   return realpath(file).catch(async (error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error;
@@ -45,6 +58,15 @@ function settings(content: string | null, file: string): JsonObject {
   return value;
 }
 
+function readImageMcp(content: string | null, file: string): unknown {
+  const value = parseConfig(content ?? '', file, { allowEmptyContent: true });
+  if (value === undefined) return;
+  if (!object(value) || (Object.hasOwn(value, 'servers') && !object(value.servers))) {
+    throw new UserError(`${file} 的 MCP 配置或 servers 字段必须是对象`, 409);
+  }
+  return object(value.servers) ? value.servers[IMAGE_MCP_NAME] : undefined;
+}
+
 function ownsFields(current: JsonObject, previous: JsonObject): boolean {
   return Object.keys(previous).every(key => equal(current[key], previous[key]));
 }
@@ -53,7 +75,7 @@ export class ConnectionManager {
   constructor(
     readonly store: StateStore,
     private readonly catalog: () => Promise<Catalog>,
-    private readonly configuredRoots: string[] = [],
+    private readonly options: { configuredRoots?: string[]; magpieCommand?: string } = {},
   ) { }
 
   async initialize(): Promise<void> {
@@ -62,7 +84,9 @@ export class ConnectionManager {
 
   async instances() {
     const state = await this.store.read();
-    return discover([...this.configuredRoots, ...state.roots, ...state.connections.map(c => c.root)]);
+    return discover([
+      ...(this.options.configuredRoots ?? []), ...state.roots, ...state.connections.map(c => c.root),
+    ]);
   }
 
   async list(): Promise<Connection[]> {
@@ -175,6 +199,13 @@ export class ConnectionManager {
     const changes = await this.prepareModels({
       state, connection, paths: modelPaths, group: modelGroup(catalog),
     });
+    const mcpPaths = [...new Set(await Promise.all(
+      profiles.map(profile => filePath(profile.mcpPath)),
+    ))];
+    changes.push(...await this.prepareImageMcp({
+      state, connection, paths: mcpPaths,
+      server: imageMcpServer(catalog.baseUrl, this.options.magpieCommand),
+    }));
 
     if (defaultModelId !== undefined) {
       const settingPaths = [...new Set(await Promise.all(
@@ -231,6 +262,40 @@ export class ConnectionManager {
     return changes;
   }
 
+  /** 合并 Magpie Image 条目，并记录断开时需要恢复的内容 */
+  private async prepareImageMcp(input: FileEditContext & { server: JsonObject }): Promise<Change[]> {
+    const { state, connection, paths, server } = input;
+    const changes: Change[] = [];
+
+    for (const file of paths) {
+      if (state.connections.some(other => other.id !== connection.id
+        && other.imageMcp?.some(item => item.path === file))) {
+        throw new UserError('该 MCP 配置已由另一个实例连接管理', 409);
+      }
+      const before = await readOptional(file);
+      const current = readImageMcp(before, file);
+      const managed = connection.imageMcp?.find(item => item.path === file);
+
+      // 同名条目由用户管理，已接管的条目被用户修改或删除时也保留现状
+      if (managed ? !equal(current, managed.server) : current !== undefined) continue;
+
+      const after = equal(current, server)
+        ? before! : editJson(before ?? '{}\n', IMAGE_MCP_PATH, server);
+      if (managed) {
+        managed.restoreWhole &&= before === managed.lastContent;
+        managed.server = server;
+        managed.lastContent = after;
+      } else {
+        connection.imageMcp ??= [];
+        connection.imageMcp.push({
+          path: file, original: before, lastContent: after, server, restoreWhole: true,
+        });
+      }
+      changes.push({ path: file, before, after });
+    }
+    return changes;
+  }
+
   /** 准备默认模型改动，并记录首次接管前的值 */
   private async prepareDefaults(input: FileEditContext & { modelId: string }): Promise<Change[]> {
     const { state, connection, paths, modelId } = input;
@@ -276,6 +341,7 @@ export class ConnectionManager {
       const changes: Change[] = [];
       const conflicts: string[] = [];
       const keptModels: Connection['models'] = [];
+      const keptImageMcp: NonNullable<Connection['imageMcp']> = [];
 
       for (const managed of connection.models) {
         const before = await readOptional(managed.path);
@@ -316,9 +382,28 @@ export class ConnectionManager {
         changes.push({ path: managed.path, before, after });
       }
 
+      for (const managed of connection.imageMcp ?? []) {
+        try {
+          const before = await readOptional(managed.path);
+          const current = readImageMcp(before, managed.path);
+          if (current === undefined) continue;
+          if (!equal(current, managed.server)) {
+            conflicts.push(`${managed.path}：Magpie Image 已被用户更改，保留当前条目`);
+            continue;
+          }
+          const after = managed.restoreWhole && before === managed.lastContent
+            ? managed.original : editJson(before!, IMAGE_MCP_PATH, undefined);
+          changes.push({ path: managed.path, before, after });
+        } catch (error) {
+          conflicts.push(`${managed.path}：${errorMessage(error)}`);
+          keptImageMcp.push(managed);
+        }
+      }
+
       connection.models = keptModels;
       connection.defaults = [];
-      if (keptModels.length) {
+      connection.imageMcp = keptImageMcp;
+      if (keptModels.length || keptImageMcp.length) {
         connection.error = conflicts.join('\n');
       } else {
         state.connections = state.connections.filter(item => item.id !== id);

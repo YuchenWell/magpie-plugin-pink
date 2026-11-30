@@ -113,6 +113,7 @@ export async function inspectInstance(root: string): Promise<Instance> {
     id: 'default', name: '默认 Profile',
     modelsPath: path.join(userDir, 'chatLanguageModels.json'),
     settingsPath: path.join(userDir, 'settings.json'),
+    mcpPath: path.join(userDir, 'mcp.json'),
     inheritsModels: false,
   }];
   const instance: Instance = { id: instanceId(root), root, name: 'PinK', profiles };
@@ -140,6 +141,7 @@ export async function inspectInstance(root: string): Promise<Instance> {
         name: typeof entry.name === 'string' ? entry.name : id,
         modelsPath: path.join(flags.languageModels ? userDir : directory, 'chatLanguageModels.json'),
         settingsPath: path.join(flags.settings ? userDir : directory, 'settings.json'),
+        mcpPath: path.join(flags.mcp ? userDir : directory, 'mcp.json'),
         inheritsModels: flags.languageModels === true,
       });
     }

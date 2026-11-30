@@ -4,11 +4,13 @@ import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createServer as createProbe } from 'node:net';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 
 const execute = promisify(execFile);
 const root = path.resolve(process.env.PINK_PLUGIN_PACKAGE || process.cwd());
@@ -29,18 +31,23 @@ if (process.platform === 'darwin') {
 const user = path.join(userDataDir, 'User');
 const models = path.join(user, 'chatLanguageModels.json');
 const settings = path.join(user, 'settings.json');
+const mcp = path.join(user, 'mcp.json');
 const original = '{"chat.defaultModel":"original"}\n';
 const devUser = path.join(path.dirname(userDataDir), 'pink-dev', 'User');
 const devModels = path.join(devUser, 'chatLanguageModels.json');
 const devSettings = path.join(devUser, 'settings.json');
+const devMcp = path.join(devUser, 'mcp.json');
 const devOriginal = '{"chat.defaultModel":"dev-original"}\n';
 const providerId = 'pink-check-' + randomBytes(4).toString('hex');
+const imageModel = 'gpt-image-1';
+const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jr3sAAAAASUVORK5CYII=';
 const env = {
   ...process.env, HOME: home, USERPROFILE: home,
   APPDATA: path.join(home, 'AppData'), LOCALAPPDATA: path.join(home, 'LocalAppData'),
   XDG_CONFIG_HOME: path.join(home, '.config'), XDG_CACHE_HOME: path.join(home, '.cache'),
   XDG_DATA_HOME: path.join(home, '.local/share'), XDG_STATE_HOME: path.join(home, '.local/state'),
   MAGPIE_BUN: bun,
+  PATH: [path.dirname(binary), process.env.PATH].join(path.delimiter),
 };
 delete env.MAGPIE_ADDR;
 
@@ -55,8 +62,16 @@ async function freePort() {
 const gatewayPort = await freePort();
 const webPort = await freePort();
 const endpoint = `http://127.0.0.1:${gatewayPort}`;
+let drawingModel;
 const upstream = createServer(async (request, response) => {
-  for await (const _chunk of request) { /* 消费测试请求，不保存正文 */ }
+  const chunks = [];
+  for await (const chunk of request) chunks.push(chunk);
+  if (request.url === '/v1/images/generations') {
+    drawingModel = JSON.parse(Buffer.concat(chunks)).model;
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ data: [{ b64_json: image }] }));
+    return;
+  }
   const data = request.method === 'POST' ? {
     id: 'pink-plugin-fixture', object: 'chat.completion', model: 'two',
     choices: [{
@@ -65,7 +80,7 @@ const upstream = createServer(async (request, response) => {
       finish_reason: 'stop',
     }],
     usage: { prompt_tokens: 21, completion_tokens: 7, total_tokens: 28 },
-  } : { data: [{ id: 'one' }, { id: 'two' }] };
+  } : { data: [{ id: 'one' }, { id: 'two' }, { id: imageModel }] };
   response.writeHead(200, { 'content-type': 'application/json' });
   response.end(JSON.stringify(data));
 }).listen(0, '127.0.0.1');
@@ -133,6 +148,57 @@ async function workerExited(label) {
   }, label, 5000);
 }
 
+async function verifyImageMcp(server) {
+  const project = path.join(home, 'Cocos Project');
+  await mkdir(project);
+  const child = spawn(server.command, server.args, {
+    cwd: home, env: { ...env, ...server.env },
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const lines = createInterface({ input: child.stdout });
+  const messages = lines[Symbol.asyncIterator]();
+  const exited = once(child, 'exit');
+  const timer = setTimeout(() => child.kill('SIGKILL'), 30000);
+  let id = 0;
+  let askedForProject = false;
+  const send = message => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+  async function request(method, params) {
+    send({ id: ++id, method, params });
+    for (let line = await messages.next(); !line.done; line = await messages.next()) {
+      const message = JSON.parse(line.value);
+      if (message.method === 'roots/list') {
+        askedForProject = true;
+        send({ id: message.id, result: { roots: [{ uri: pathToFileURL(project).href }] } });
+        continue;
+      }
+      if (message.id !== id) continue;
+      assert.equal(message.error, undefined);
+      return message.result;
+    }
+    throw new Error(`Magpie Image 未响应 ${method}`);
+  }
+  try {
+    await request('initialize', {
+      protocolVersion: '2024-11-05', capabilities: { roots: {} }, clientInfo: { name: 'pink', version: '1' },
+    });
+    send({ method: 'notifications/initialized' });
+    const list = await request('tools/list', {});
+    const tool = list.tools.find(tool => tool.name === 'generate_image');
+    assert.equal(tool?.inputSchema.properties.path.type, 'string');
+    const result = await request('tools/call', {
+      name: 'generate_image', arguments: { prompt: 'A pixel art tank', path: 'assets/tank.png' },
+    });
+    assert.equal(result.isError, undefined, JSON.stringify(result));
+    assert.equal(askedForProject, true);
+    assert.equal(drawingModel, imageModel);
+    assert.deepEqual(await readFile(path.join(project, 'assets', 'tank.png')), Buffer.from(image, 'base64'));
+  } finally {
+    child.stdin.end();
+    await exited;
+    clearTimeout(timer);
+  }
+}
+
 let added = false;
 try {
   await mkdir(configDir, { recursive: true });
@@ -141,11 +207,11 @@ try {
   await writeFile(settings, original);
   await writeFile(devSettings, devOriginal);
   await writeFile(path.join(configDir, 'settings.json'), JSON.stringify({
-    port: gatewayPort, noAccountDiscovery: true,
+    port: gatewayPort, noAccountDiscovery: true, imageGen: `${providerId}/${imageModel}`,
   }));
   await writeFile(path.join(configDir, 'providers.json'), JSON.stringify({ providers: [{
     id: providerId, name: 'Local test fixture', key: 'fixture-only',
-    chat: `http://127.0.0.1:${upstream.address().port}/v1`, models: ['one', 'two'],
+    chat: `http://127.0.0.1:${upstream.address().port}/v1`, models: ['one', 'two', imageModel],
   }] }));
   await writeFile(path.join(configDir, 'plugins.json'), '{"plugins":[]}');
   await cli('plugin', 'add', root);
@@ -164,6 +230,10 @@ try {
   );
   assert.ok((await readFile(models, 'utf8')).includes('Bearer magpie-pink'));
   assert.equal(await readFile(devModels, 'utf8'), await readFile(models, 'utf8'));
+  const connectedMcp = await readFile(mcp, 'utf8');
+  assert.equal(await readFile(devMcp, 'utf8'), connectedMcp);
+  const mcpServers = JSON.parse(connectedMcp).servers;
+  assert.deepEqual(Object.keys(mcpServers), ['magpie-image']);
   await cli('pink', `magpie/${providerId}/two`);
   await until(
     async () => (await optional(settings))?.includes(`${providerId}/two`)
@@ -186,6 +256,8 @@ try {
   assert.equal(usage.input, 21);
   assert.equal(usage.output, 7);
   assert.equal(usage.rows[0].agentName, 'PinK');
+  assert.equal(await readFile(mcp, 'utf8'), connectedMcp);
+  await verifyImageMcp(mcpServers['magpie-image']);
   const connectedModels = await readFile(models, 'utf8');
   const connectedSettings = await readFile(settings, 'utf8');
   await stopWeb();
@@ -202,12 +274,16 @@ try {
   );
   assert.equal(await readFile(settings, 'utf8'), original);
   assert.equal(await readFile(devSettings, 'utf8'), devOriginal);
+  assert.equal(await optional(mcp), null);
+  assert.equal(await optional(devMcp), null);
 
   await cli('pink', `magpie/${providerId}/one`);
   await until(async () => !!await optional(models), '第二次连接失败');
   await cli('plugin', 'off', root);
   await until(async () => await optional(models) === null, '官方停用插件未恢复');
   await until(async () => await optional(path.join(stateDir, 'worker.json')) === null, '停用后同步器未退出');
+  assert.equal(await optional(mcp), null);
+  assert.equal(await optional(devMcp), null);
   await cli('plugin', 'on', root);
   await cli('pink', `magpie/${providerId}/two`);
   await until(async () => !!await optional(models), '重新启用后连接失败');
@@ -217,7 +293,7 @@ try {
   await until(async () => await optional(path.join(stateDir, 'worker.json')) === null, '移除后同步器未退出');
   assert.equal(await readFile(settings, 'utf8'), original);
   assert.equal(await readFile(devSettings, 'utf8'), devOriginal);
-  console.log('官方 Magpie：双目录接入、模型切换、断开恢复与用量归属通过（模拟上游）');
+  console.log('官方 Magpie：双目录接入、模型切换、生图落盘、断开恢复与用量归属通过（模拟上游）');
 } finally {
   if (added) await cli('plugin', 'rm', root).catch(() => {});
   await writeFile(path.join(configDir, 'plugins.json'), '{"plugins":[]}').catch(() => {});

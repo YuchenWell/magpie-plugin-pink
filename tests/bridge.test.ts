@@ -4,8 +4,9 @@ import path from 'node:path';
 import { Bridge } from '../src/bridge.js';
 import { defaultRoots } from '../src/discovery.js';
 import { agent, connect } from '../src/pink.agent.js';
-import { pluginEnabled } from '../src/runtime.js';
+import { digest, pluginEnabled } from '../src/runtime.js';
 import { parseConfig } from '../src/json.js';
+import { catalogFromControl } from '../src/gateway.js';
 import { fixture } from './helpers.js';
 import type { Launch } from '../src/types.js';
 
@@ -59,6 +60,7 @@ it('原生选择同步模型与默认值，断开后恢复', async () => {
     'chat.defaultModel': 'example/model',
   });
   expect(await readFile(f.models, 'utf8')).toContain('Bearer magpie-pink');
+  expect(await readFile(f.mcp, 'utf8')).toContain('magpie-image');
   await f.choose('example/other');
   await f.bridge.reconcile();
   expect((await f.bridge.status()).appliedModel).toBe('magpie/example/other');
@@ -66,6 +68,29 @@ it('原生选择同步模型与默认值，断开后恢复', async () => {
   expect(await f.bridge.reconcile()).toBe(false);
   expect(await readFile(f.settings, 'utf8')).toBe('{"chat.defaultModel":"original"}\n');
   expect(await readFile(f.models, 'utf8').catch(() => null)).toBeNull();
+  await expect(readFile(f.mcp)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('升级已有连接时自动补上 MCP 配置', async () => {
+  const f = await setup();
+  await f.choose();
+  await f.bridge.reconcile();
+  const statePath = path.join(f.bridge.directory, 'state.json');
+  const state = JSON.parse(await readFile(statePath, 'utf8'));
+  const connection = state.connections[0];
+  delete connection.imageMcp;
+  await writeFile(statePath, JSON.stringify(state));
+  await rm(f.mcp);
+  const control = JSON.parse(await readFile(f.bridge.control, 'utf8'));
+  const status = await f.bridge.status();
+  status.appliedDigest = digest([
+    'example/model', catalogFromControl(control), [[connection.root, connection.profileIds]],
+  ]);
+  await writeFile(f.bridge.statusPath, JSON.stringify(status));
+
+  const restarted = new Bridge(f.launch);
+  expect(await restarted.reconcile()).toBe(true);
+  expect(await readFile(f.mcp, 'utf8')).toContain('magpie-image');
 });
 
 function automaticTargets(launch: Launch) {
@@ -184,6 +209,7 @@ it('停用或移除插件时恢复，即使控制文件已经损坏', async () =
   await writeFile(f.plugins, JSON.stringify({ plugins: [{ spec: f.directory, off: true }] }));
   expect(await f.bridge.reconcile()).toBe(false);
   expect(await readFile(f.models, 'utf8').catch(() => null)).toBeNull();
+  await expect(readFile(f.mcp)).rejects.toMatchObject({ code: 'ENOENT' });
   expect((await f.bridge.status()).state).toBe('disconnected');
 });
 
