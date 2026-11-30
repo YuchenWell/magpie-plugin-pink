@@ -1,12 +1,12 @@
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { ConnectionManager } from './connections.js';
-import { canonicalRoot, defaultRoot, inspectInstance } from './discovery.js';
+import { canonicalRoot, findDefaultRoots, inspectInstance } from './discovery.js';
 import { catalogFromControl } from './gateway.js';
 import { editJson, errorMessage, object, UserError } from './json.js';
 import { digest, pluginEnabled, stateDirectory } from './runtime.js';
 import { readOptional, replaceFile, StateStore } from './store.js';
-import type { BridgeStatus, Catalog, Launch } from './types.js';
+import type { BridgeStatus, Catalog, Connection, Launch } from './types.js';
 
 export class Bridge {
   readonly directory: string;
@@ -41,32 +41,71 @@ export class Bridge {
     await replaceFile(this.statusPath, JSON.stringify(updated, null, 2));
   }
 
-  private async instance() {
-    const root = await canonicalRoot(this.launch.options.userDataDir ?? defaultRoot({
-      platform: process.platform, home: this.launch.home, env: process.env,
+  /** 解析要同步的用户数据目录及其中选定的 Profile */
+  private async targets(connections: Connection[]) {
+    const { userDataDir, profileIds } = this.launch.options;
+    const roots = userDataDir === undefined
+      ? await findDefaultRoots({
+        platform: process.platform, home: this.launch.home, env: process.env,
+      })
+      : [await canonicalRoot(userDataDir)];
+
+    if (userDataDir === undefined) {
+      for (const connection of connections) {
+        if (!roots.includes(connection.root)) roots.push(await canonicalRoot(connection.root));
+      }
+    }
+    if (!roots.length) {
+      throw new UserError('找不到 PinK 用户数据目录，请先启动一次 PinK 或设置 userDataDir');
+    }
+
+    const instances = await Promise.all([...new Set(roots)].map(inspectInstance));
+    for (const instance of instances) {
+      if (instance.error) throw new UserError(`${instance.root}：${instance.error}`);
+    }
+
+    // Profile ID 只在各自的数据目录内有效，可通过同一组 ID 选择多个目录中的 Profile
+    const requested = new Set(profileIds);
+    const targets = instances.map(instance => ({
+      instance,
+      profileIds: instance.profiles
+        .filter(profile => !profileIds || requested.has(profile.id))
+        .map(profile => profile.id),
     }));
-    const instance = await inspectInstance(root);
-    if (instance.error) throw new UserError(instance.error);
-    return instance;
+    if (profileIds && [...requested].some(id => !targets.some(target => target.profileIds.includes(id)))) {
+      throw new UserError('找不到指定的 Profile，请核对 profileIds');
+    }
+    const selected = targets.filter(target => target.profileIds.length);
+    if (!selected.length) throw new UserError('请至少选择一个 Profile');
+    return selected;
   }
 
-  /** 发现正式版后才创建标记，让原生 Agent 列表显示 PinK */
+  /** 找到用户数据目录后创建检测标记，让原生 Agent 列表显示 PinK */
   async initialize(): Promise<void> {
     await this.manager.initialize();
-    const instance = await this.instance();
+    const { connections } = await this.store.read();
+    const targets = await this.targets(connections);
     await mkdir(path.join(this.directory, 'detected'), { recursive: true, mode: 0o700 });
 
     // 不覆盖 Magpie 正在管理的控制文件
     if (await readOptional(this.control) === null) {
       await replaceFile(this.control, '{}\n');
     }
-    return this.publish({ ...(await this.status()), root: instance.root });
+    const roots = connections.length
+      ? connections.map(connection => connection.root)
+      : targets.map(target => target.instance.root);
+    return this.publish({ ...(await this.status()), root: roots[0], roots });
   }
 
   async restore(): Promise<string[]> {
     const conflicts: string[] = [];
-    for (const connection of await this.manager.list()) {
-      conflicts.push(...await this.manager.disconnect(connection.id));
+    const { connections } = await this.store.read();
+    for (const connection of connections) {
+      try {
+        conflicts.push(...await this.manager.disconnect(connection.id));
+      } catch (error) {
+        conflicts.push(`${connection.root}：${errorMessage(error)}`);
+      }
     }
     await this.publish({
       state: conflicts.length ? 'error' : 'disconnected',
@@ -106,26 +145,25 @@ export class Bridge {
       this.catalog = catalogFromControl(current);
       const model = selected.slice('magpie/'.length);
       if (!this.catalog.models.some(item => item.id === model)) throw new UserError('所选模型不在目录中');
-      const instance = await this.instance();
-      const profileIds = this.launch.options.profileIds ?? instance.profiles.map(profile => profile.id);
-      const desired = digest([model, this.catalog, instance.root, profileIds]);
-      if (status.state === 'connected' && status.appliedDigest === desired) return true;
+      const { connections } = await this.store.read();
+      const targets = await this.targets(connections);
+      const desired = digest([model, this.catalog, targets.map(({ instance, profileIds }) =>
+        [instance.root, profileIds])]);
+      if (status.state === 'connected' && status.appliedDigest === desired
+        && connections.length === targets.length) return true;
 
-      // 范围变化先由用户断开，避免新目录失败后旧连接已经被拆除
-      for (const previous of await this.manager.list()) {
-        if (previous.id !== instance.id
-          || digest([...previous.profileIds].sort()) !== digest([...profileIds].sort())) {
-          throw new UserError('请先断开 PinK，再调整数据目录或 Profile 范围');
-        }
-      }
-
-      await this.manager.addRoot(instance.root);
-      await this.manager.connect({
-        instanceId: instance.id, profileIds,
-        defaultModelId: status.appliedModel === selected ? undefined : model,
+      const connectedIds = new Set(connections.map(connection => connection.id));
+      const modelChanged = status.appliedModel !== selected;
+      await this.manager.connectAll(targets.map(target => ({
+        ...target,
+        defaultModelId: modelChanged || !connectedIds.has(target.instance.id) ? model : undefined,
+      })), {
+        preserveScope: true,
+        includeNewProfiles: this.launch.options.profileIds === undefined,
       });
+      const roots = targets.map(target => target.instance.root);
       await this.publish({
-        state: 'connected', root: instance.root, appliedModel: selected, appliedDigest: desired,
+        state: 'connected', root: roots[0], roots, appliedModel: selected, appliedDigest: desired,
       });
       return true;
     } catch (error) {

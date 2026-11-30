@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from 'vitest';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { canonicalRoot, defaultRoot, inspectInstance, profileLocation } from '../src/discovery.js';
+import { canonicalRoot, defaultRoots, inspectInstance, profileLocation } from '../src/discovery.js';
 import { fixture } from './helpers.js';
 
 const directories: string[] = [];
@@ -9,14 +9,25 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map(p => rm(p, { recursive: true, force: true })));
 });
 
-it('三个平台仅探测正式版，并尊重 XDG 和 APPDATA', () => {
-  expect(defaultRoot({ platform: 'darwin', home: '/home/me', env: {} }))
-    .toBe('/home/me/Library/Application Support/PinK');
-  expect(defaultRoot({ platform: 'linux', home: '/home/me', env: {} })).toBe('/home/me/.config/PinK');
-  expect(defaultRoot({ platform: 'linux', home: '/home/me', env: { XDG_CONFIG_HOME: '/custom' } }))
-    .toBe('/custom/PinK');
-  expect(defaultRoot({ platform: 'win32', home: 'C:\\Users\\me', env: { APPDATA: 'D:\\Config' } }))
-    .toBe('D:\\Config\\PinK');
+it('三个平台按正式版、开发脚本、调试配置的顺序探测，并尊重 XDG 和 APPDATA', () => {
+  expect(defaultRoots({ platform: 'darwin', home: '/home/me', env: {} })).toEqual([
+    '/home/me/Library/Application Support/PinK',
+    '/home/me/Library/Application Support/pink-dev',
+    '/home/me/.pink-dev',
+  ]);
+  expect(defaultRoots({ platform: 'linux', home: '/home/me', env: {} })).toEqual([
+    '/home/me/.config/PinK', '/home/me/.config/pink-dev', '/home/me/.pink-dev',
+  ]);
+  expect(defaultRoots({ platform: 'linux', home: '/home/me', env: { XDG_CONFIG_HOME: '/custom' } }))
+    .toEqual(['/custom/PinK', '/custom/pink-dev', '/home/me/.pink-dev']);
+  const home = 'C:\\Users\\me';
+  expect(defaultRoots({ platform: 'win32', home, env: {} })).toEqual([
+    'C:\\Users\\me\\AppData\\Roaming\\PinK',
+    'C:\\Users\\me\\AppData\\Roaming\\pink-dev',
+    'C:\\Users\\me\\.pink-dev',
+  ]);
+  expect(defaultRoots({ platform: 'win32', home, env: { APPDATA: 'D:\\Config' } }))
+    .toEqual(['D:\\Config\\PinK', 'D:\\Config\\pink-dev', 'C:\\Users\\me\\.pink-dev']);
 });
 
 it('不允许 Profile 登记信息越过 profiles 目录', () => {
@@ -42,10 +53,13 @@ it('读取 Profile 继承标记，并忽略已删除的目录', async () => {
   });
 });
 
-it('自定义目录也拒绝 pink-dev', async () => {
+it('允许显式指定 pink-dev 或其 User 目录', async () => {
   const f = await fixture();
   directories.push(f.directory);
   const dev = path.join(f.directory, 'pink-dev');
-  await mkdir(path.join(dev, 'User'), { recursive: true });
-  await expect(canonicalRoot(dev)).rejects.toThrow('不支持 pink-dev');
+  const user = path.join(dev, 'User');
+  await mkdir(user, { recursive: true });
+  const root = await realpath(dev);
+  await expect(canonicalRoot(dev)).resolves.toBe(root);
+  await expect(canonicalRoot(user)).resolves.toBe(root);
 });

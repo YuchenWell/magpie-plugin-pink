@@ -30,6 +30,10 @@ const user = path.join(userDataDir, 'User');
 const models = path.join(user, 'chatLanguageModels.json');
 const settings = path.join(user, 'settings.json');
 const original = '{"chat.defaultModel":"original"}\n';
+const devUser = path.join(path.dirname(userDataDir), 'pink-dev', 'User');
+const devModels = path.join(devUser, 'chatLanguageModels.json');
+const devSettings = path.join(devUser, 'settings.json');
+const devOriginal = '{"chat.defaultModel":"dev-original"}\n';
 const providerId = 'pink-check-' + randomBytes(4).toString('hex');
 const env = {
   ...process.env, HOME: home, USERPROFILE: home,
@@ -133,7 +137,9 @@ let added = false;
 try {
   await mkdir(configDir, { recursive: true });
   await mkdir(user, { recursive: true });
+  await mkdir(devUser, { recursive: true });
   await writeFile(settings, original);
+  await writeFile(devSettings, devOriginal);
   await writeFile(path.join(configDir, 'settings.json'), JSON.stringify({
     port: gatewayPort, noAccountDiscovery: true,
   }));
@@ -152,12 +158,18 @@ try {
   await workerExited('离线 CLI 结束后同步器未退出');
   await startWeb();
   await until(
-    async () => (await optional(settings))?.includes(`${providerId}/one`),
-    '原生 Agent 连接未落地',
+    async () => (await optional(settings))?.includes(`${providerId}/one`)
+      && (await optional(devSettings))?.includes(`${providerId}/one`),
+    '正式版和开发版未同时接入',
   );
   assert.ok((await readFile(models, 'utf8')).includes('Bearer magpie-pink'));
+  assert.equal(await readFile(devModels, 'utf8'), await readFile(models, 'utf8'));
   await cli('pink', `magpie/${providerId}/two`);
-  await until(async () => (await optional(settings))?.includes(`${providerId}/two`), '原生模型切换未落地');
+  await until(
+    async () => (await optional(settings))?.includes(`${providerId}/two`)
+      && (await optional(devSettings))?.includes(`${providerId}/two`),
+    '正式版和开发版未同时切换模型',
+  );
 
   const answer = await fetch(endpoint + '/v1/chat/completions', {
     method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer magpie-pink' },
@@ -184,8 +196,12 @@ try {
   await cli('pink', 'default');
   await workerExited('离线断开命令结束后同步器未退出');
   await startWeb();
-  await until(async () => await optional(models) === null, '原生断开未恢复');
+  await until(
+    async () => await optional(models) === null && await optional(devModels) === null,
+    '断开后未恢复两套配置',
+  );
   assert.equal(await readFile(settings, 'utf8'), original);
+  assert.equal(await readFile(devSettings, 'utf8'), devOriginal);
 
   await cli('pink', `magpie/${providerId}/one`);
   await until(async () => !!await optional(models), '第二次连接失败');
@@ -200,7 +216,8 @@ try {
   await until(async () => await optional(models) === null, '官方移除插件未恢复');
   await until(async () => await optional(path.join(stateDir, 'worker.json')) === null, '移除后同步器未退出');
   assert.equal(await readFile(settings, 'utf8'), original);
-  console.log('官方 Magpie：宿主退出、离线操作补同步、原生 Agent 生命周期与用量归属通过（模拟上游）');
+  assert.equal(await readFile(devSettings, 'utf8'), devOriginal);
+  console.log('官方 Magpie：双目录接入、模型切换、断开恢复与用量归属通过（模拟上游）');
 } finally {
   if (added) await cli('plugin', 'rm', root).catch(() => {});
   await writeFile(path.join(configDir, 'plugins.json'), '{"plugins":[]}').catch(() => {});

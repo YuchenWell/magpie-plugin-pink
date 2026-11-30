@@ -1,25 +1,58 @@
 import { createHash } from 'node:crypto';
-import { access, readFile, realpath } from 'node:fs/promises';
+import { access, readFile, realpath, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { object, parseConfig, UserError, errorMessage } from './json.js';
 import type { Instance, Profile } from './types.js';
 
-/** 返回正式版 PinK 的默认数据目录 */
-export function defaultRoot(options: {
+interface DefaultRootOptions {
   platform: string;
   home: string;
   env: NodeJS.ProcessEnv;
-}): string {
+}
+
+/** 按探测顺序返回正式版、开发启动脚本和调试配置使用的目录 */
+export function defaultRoots(options: DefaultRootOptions): [string, string, string] {
   const { platform, home, env } = options;
+  const platformPath = platform === 'win32' ? path.win32 : path.posix;
+  let appData: string;
   if (platform === 'win32') {
-    return path.win32.join(env.APPDATA || path.win32.join(home, 'AppData', 'Roaming'), 'PinK');
+    appData = env.APPDATA || platformPath.join(home, 'AppData', 'Roaming');
+  } else if (platform === 'darwin') {
+    appData = platformPath.join(home, 'Library', 'Application Support');
+  } else {
+    appData = env.XDG_CONFIG_HOME || platformPath.join(home, '.config');
   }
-  if (platform === 'darwin') {
-    return path.posix.join(home, 'Library', 'Application Support', 'PinK');
+
+  return [
+    platformPath.join(appData, 'PinK'),
+    platformPath.join(appData, 'pink-dev'),
+    platformPath.join(home, '.pink-dev'),
+  ];
+}
+
+/** 检查 PinK 是否已在该位置创建 User 目录
+ *
+ * 只有目录缺失时才继续探测，权限等访问错误交给调用方处理
+ */
+async function hasUserDirectory(root: string): Promise<boolean> {
+  try {
+    return (await stat(path.join(root, 'User'))).isDirectory();
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    throw error;
   }
-  return path.posix.join(env.XDG_CONFIG_HOME || path.posix.join(home, '.config'), 'PinK');
+}
+
+/** 找到所有已初始化的默认数据目录 */
+export async function findDefaultRoots(options: DefaultRootOptions): Promise<string[]> {
+  const roots = new Set<string>();
+  for (const root of defaultRoots(options)) {
+    if (await hasUserDirectory(root)) roots.add(await canonicalRoot(root));
+  }
+  return [...roots];
 }
 
 export function instanceId(root: string): string {
@@ -34,12 +67,9 @@ export async function canonicalRoot(input: string): Promise<string> {
     throw new UserError('数据目录不存在');
   });
   if (path.basename(root) === 'User') root = path.dirname(root);
-  if (path.basename(root).toLowerCase() === 'pink-dev') {
-    throw new UserError('本插件仅支持正式版 PinK，不支持 pink-dev');
+  if (!await hasUserDirectory(root)) {
+    throw new UserError('该目录下没有 User 文件夹，请选择 PinK 的用户数据目录');
   }
-  await access(path.join(root, 'User')).catch(() => {
-    throw new UserError('该目录下没有 User 文件夹，请选择正式版 PinK 的用户数据目录');
-  });
   return root;
 }
 

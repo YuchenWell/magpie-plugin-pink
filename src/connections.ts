@@ -1,15 +1,21 @@
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { canonicalRoot, discover, inspectInstance } from './discovery.js';
+import { discover, inspectInstance } from './discovery.js';
 import { GROUP_NAME, modelGroup } from './gateway.js';
 import { editJson, equal, object, parseConfig, UserError, errorMessage } from './json.js';
 import { readOptional, StateStore, type Change } from './store.js';
-import type { Catalog, Connection, JsonObject, PluginState } from './types.js';
+import type { Catalog, Connection, Instance, JsonObject, PluginState } from './types.js';
 
 interface FileEditContext {
   state: PluginState;
   connection: Connection;
   paths: string[];
+}
+
+interface ConnectionTarget {
+  instance: Instance;
+  profileIds: string[];
+  defaultModelId?: string;
 }
 
 async function filePath(file: string): Promise<string> {
@@ -59,15 +65,6 @@ export class ConnectionManager {
     return discover([...this.configuredRoots, ...state.roots, ...state.connections.map(c => c.root)]);
   }
 
-  async addRoot(input: string): Promise<void> {
-    const root = await canonicalRoot(input);
-    await this.store.exclusive(async () => {
-      const state = await this.store.read();
-      if (!state.roots.includes(root)) state.roots.push(root);
-      await this.store.commit([], state);
-    });
-  }
-
   async list(): Promise<Connection[]> {
     const state = await this.store.read();
     return Promise.all(state.connections.map(async connection => {
@@ -98,25 +95,48 @@ export class ConnectionManager {
   }): Promise<void> {
     const instance = (await this.instances()).find(item => item.id === input.instanceId);
     if (!instance || instance.error) throw new UserError(instance?.error || '找不到所选 PinK 实例');
-    if (!input.profileIds.length) throw new UserError('请至少选择一个 Profile');
-    if (input.profileIds.some(id => !instance.profiles.some(profile => profile.id === id))) {
-      throw new UserError('Profile 已变化，请刷新后重试');
-    }
+    await this.connectAll([{ ...input, instance }]);
+  }
 
+  /** 在同一事务里同步所有目标
+   *
+   * 保留连接范围时，允许新增目录。自动选择 Profile 时也可加入新建的 Profile。
+   */
+  async connectAll(
+    targets: ConnectionTarget[],
+    { preserveScope = false, includeNewProfiles = false } = {},
+  ): Promise<void> {
     const catalog = await this.catalog();
     await this.store.exclusive(async () => {
       const state = await this.store.read();
-      let connection = state.connections.find(item => item.id === instance.id);
-      if (!connection) {
-        connection = {
-          id: instance.id, root: instance.root, profileIds: [], models: [], defaults: [], syncedAt: '',
-        };
-        state.connections.push(connection);
+      if (preserveScope && state.connections.some(connection => {
+        const target = targets.find(item => item.instance.id === connection.id);
+        return !target
+          || (!includeNewProfiles && target.profileIds.length !== connection.profileIds.length)
+          || connection.profileIds.some(id => !target.profileIds.includes(id));
+      })) {
+        throw new UserError('请先断开 PinK，再调整数据目录或 Profile 范围');
       }
-      connection.profileIds = [...new Set([...connection.profileIds, ...input.profileIds])];
-      const changes = await this.prepare({
-        state, connection, catalog, defaultModelId: input.defaultModelId,
-      });
+
+      const changes: Change[] = [];
+      for (const { instance, profileIds, defaultModelId } of targets) {
+        if (!profileIds.length) throw new UserError('请至少选择一个 Profile');
+        if (profileIds.some(id => !instance.profiles.some(profile => profile.id === id))) {
+          throw new UserError('Profile 已变化，请刷新后重试');
+        }
+
+        if (!state.roots.includes(instance.root)) state.roots.push(instance.root);
+        let connection = state.connections.find(item => item.id === instance.id);
+        if (!connection) {
+          connection = {
+            id: instance.id, root: instance.root, profileIds: [], models: [], defaults: [], syncedAt: '',
+          };
+          state.connections.push(connection);
+        }
+        connection.profileIds = [...new Set([...connection.profileIds, ...profileIds])];
+        changes.push(...await this.prepare({ state, connection, catalog, defaultModelId }));
+      }
+
       await this.store.commit(changes, state);
     });
   }

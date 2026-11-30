@@ -87,6 +87,7 @@ export interface BridgeStatus {
   state: 'idle' | 'connected' | 'disconnected' | 'error';
   updatedAt: string;
   root?: string;
+  roots?: string[];
   appliedModel?: string;
   appliedDigest?: string;
   failedControl?: string;

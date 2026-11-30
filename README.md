@@ -45,17 +45,18 @@ Magpie 未运行时，仅执行 CLI 模型选择或断开命令不保证立即�
 
 ## 配置
 
-默认查找当前系统的 PinK 用户数据目录，同步已登记的 Profile 并遵循其继承设置。
-可在 Magpie 的插件选项中指定目录和 Profile；调整范围前先断开：
+插件会同时接入已初始化的正式版、开发启动脚本使用的 `pink-dev` 和调试配置使用的 `~/.pink-dev`。在 Magpie 打开一次「PinK」，这些环境都会收到模型列表，并可在各自的 PinK 中选择模型。断开时，各目录分别恢复仍由插件管理的配置。
+
+如果只想接入某个环境或使用自定义数据目录，先在 Magpie 断开，再在插件选项中指定 `userDataDir`。重启 Magpie 后重新连接。
 
 ```json
 {
-  "userDataDir": "/path/to/PinK",
+  "userDataDir": "~/.pink-dev",
   "profileIds": ["default"]
 }
 ```
 
-`userDataDir` 应包含 `User` 子目录；省略 `profileIds` 表示全部 Profile。
+`userDataDir` 应包含 `User` 子目录。设置 `profileIds` 时，插件只同步各目录中匹配的 Profile，并遵循其继承设置。省略时同步全部 Profile。
 同一系统用户仅由一个 Magpie 配置管理此连接。
 
 状态和恢复记录保存在 `~/.config/magpie-pink`。遇到手动修改冲突时，

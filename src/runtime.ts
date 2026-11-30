@@ -60,7 +60,7 @@ export async function launchConfig(packageRoot: string, options: PluginOptions):
   );
 
   if (options.userDataDir !== undefined && typeof options.userDataDir !== 'string') {
-    throw new UserError('userDataDir 必须是正式版 PinK 的数据目录');
+    throw new UserError('userDataDir 必须是 PinK 用户数据目录的路径');
   }
   if (options.profileIds !== undefined && (
     !Array.isArray(options.profileIds)
